@@ -126,4 +126,4 @@ If you encounter issues building for Android, ensure:
 
 ## License
 
-This demo app is for educational purposes.
+This demo app is for educational purposes.# BackgroundGeolocationDemo
