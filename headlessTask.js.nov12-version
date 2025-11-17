@@ -1,0 +1,716 @@
+/**
+ * Headless Task for BackgroundGeolocation
+ *
+ * UNIFIED PROCESS: This handles auto-start/stop logic in KILL MODE
+ * The same logic runs in App.tsx for foreground/background/sleep modes
+ *
+ * App States:
+ * - Foreground/Background/Sleep: Handled by App.tsx onLocation callback
+ * - Kill Mode: Handled here in headlessTask.js location event handler
+ *
+ * Both implementations use:
+ * - locationUpdateInterval: 10000 (10 seconds) - ensures coordinates every 10s
+ * - MIN_COORDINATES_FOR_STOP: 20 - need 20 coordinates to check
+ * - STATIONARY_RADIUS_METERS: 50 - coordinates must be within 50m
+ * - Same auto-stop conditions: vehicleIsStationary && coordinatesStationary
+ *
+ * IMPORTANT iOS LIMITATION:
+ * When the app is FULLY TERMINATED (swiped away), iOS may not allow
+ * JavaScript execution. The headless task may not execute on iOS.
+ * However, BackgroundGeolocation's native service continues tracking,
+ * and data is processed when the app is restored (fallback mechanism).
+ */
+
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import BackgroundGeolocation from 'react-native-background-geolocation';
+import { Platform } from 'react-native';
+
+const ACTIVE_TRIP_KEY = 'active_trip_state';
+const TRACKING_MODE_KEY = 'tracking_mode';
+const AUTO_START_SPEED_MPH = 5; // 5 mph = ~2.24 m/s
+const MAX_ACCURACY_METERS = 100; // Only trust speed if GPS accuracy is better than 100 meters
+const AUTO_START_CONFIRMATION_COUNT = 2; // Require 2 consecutive readings >= 5 mph before starting
+
+const MIN_COORDINATES_FOR_STOP = 20; // Need at least 20 coordinates to check
+const STATIONARY_RADIUS_METERS = 50; // Consider stationary if all coordinates within 50 meters
+const STATIONARY_SPEED_MPH = 1; // Consider stationary if speed < 1 mph
+
+function calculateDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371000; // Earth radius in meters
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+// Check if last N coordinates are within a small radius (vehicle is stationary)
+// Made more lenient to handle GPS drift - requires 90% of coordinates within radius
+function areCoordinatesStationary(coordinates, minCount, radiusMeters) {
+  if (!coordinates || coordinates.length < minCount) {
+    return false; // Not enough coordinates yet
+  }
+
+  // Get last N coordinates
+  const lastCoordinates = coordinates.slice(-minCount);
+
+  // Calculate average position to account for GPS drift
+  let totalLat = 0;
+  let totalLon = 0;
+  for (let i = 0; i < lastCoordinates.length; i++) {
+    totalLat += lastCoordinates[i].latitude;
+    totalLon += lastCoordinates[i].longitude;
+  }
+  const avgLat = totalLat / lastCoordinates.length;
+  const avgLon = totalLon / lastCoordinates.length;
+
+  // Count how many coordinates are within radius of average position
+  let withinRadiusCount = 0;
+  for (let i = 0; i < lastCoordinates.length; i++) {
+    const distance = calculateDistance(
+      avgLat,
+      avgLon,
+      lastCoordinates[i].latitude,
+      lastCoordinates[i].longitude,
+    );
+    if (distance <= radiusMeters) {
+      withinRadiusCount++;
+    }
+  }
+
+  // Require at least 80% of coordinates to be within radius (more lenient for GPS drift)
+  // For 20 coordinates, this means at least 16 must be within 50m
+  // Reduced from 90% to 80% to handle GPS drift better on both iOS and Android
+  const requiredCount = Math.ceil(lastCoordinates.length * 0.8);
+  const isStationary = withinRadiusCount >= requiredCount;
+
+  return isStationary;
+}
+
+// Throttle logging to prevent infinite loops
+let lastLogTime = 0;
+const LOG_THROTTLE_MS = 5000; // Only log every 5 seconds max
+
+// Track last coordinate update time
+let lastCoordinateUpdateTime = 0;
+const COORDINATE_UPDATE_THROTTLE_MS = 10000;
+// This ensures we collect 20 coordinates in ~3.3 minutes for auto-stop detection
+
+// Track recent speed readings for auto-start confirmation (in kill mode)
+let recentSpeedReadings = [];
+
+const headlessTask = async event => {
+  // Wrap entire headless task in try-catch to prevent crashes
+  try {
+    if (!event || !event.name) {
+      return; // Invalid event, skip
+    }
+
+    const { name, params } = event;
+
+    // Throttle logging - only log occasionally to prevent spam
+    // Use safe logging that won't crash if console is unavailable
+    const now = Date.now();
+    const shouldLog = now - lastLogTime > LOG_THROTTLE_MS;
+    if (shouldLog) {
+      try {
+        const platform = Platform?.OS || 'UNKNOWN';
+        console.log(`[HeadlessTask] [${platform.toUpperCase()}] Event:`, name);
+      } catch (logError) {
+        // Silently fail logging - don't crash on log errors
+      }
+      lastLogTime = now;
+    }
+
+    // Handle motionChange events (if available) - skip, not needed
+    if (name === 'motionchange') {
+      return; // Skip motion change events, we use location data
+    }
+
+    // Handle location events (heartbeat events may not have location data)
+    if (name === 'location') {
+      const location = params;
+      const platform = Platform?.OS || 'UNKNOWN'; // Declare once for this handler
+
+      try {
+        // Check if location has coords (heartbeat might not have location data)
+        if (!location || !location.coords) {
+          console.log(
+            '[HeadlessTask] Location event missing coords data, skipping',
+          );
+          return;
+        }
+
+        // Get current tracking mode
+        let trackingMode;
+        try {
+          trackingMode = await AsyncStorage.getItem(TRACKING_MODE_KEY);
+        } catch (error) {
+          console.error('[HeadlessTask] Error reading tracking mode:', error);
+          trackingMode = 'auto'; // Default to auto on error
+        }
+        if (trackingMode !== 'auto') {
+          return; // Not in auto mode, skip
+        }
+
+        // Get current trip state
+        let tripState = null;
+        try {
+          const tripStateData = await AsyncStorage.getItem(ACTIVE_TRIP_KEY);
+          if (tripStateData) {
+            tripState = JSON.parse(tripStateData);
+          }
+        } catch (error) {
+          console.error(
+            '[HeadlessTask] Error reading/parsing trip state:',
+            error,
+          );
+          // On error, continue - tripState will be null, which is fine
+          tripState = null;
+        }
+        const isTripActive = tripState?.isTripActive || false;
+
+        if (!location.coords) {
+          return; // Missing coords, skip
+        }
+
+        const rawSpeed = location.coords.speed;
+        const speedMps = rawSpeed && rawSpeed >= 0 ? rawSpeed : 0;
+        const speedMph = speedMps * 2.23694; // Convert m/s to mph
+        // More lenient isMoving check - only true if explicitly moving
+        // If isMoving is undefined or false, consider not moving
+        const isMoving =
+          location.isMoving === true && location.activity?.type !== 'still';
+
+        // Only log speed occasionally to reduce spam
+        if (shouldLog && isTripActive) {
+          console.log(
+            '[HeadlessTask] Speed:',
+            speedMph.toFixed(2),
+            'mph, isMoving:',
+            isMoving,
+            'Trip active:',
+            isTripActive,
+          );
+        }
+
+        // Auto-start: Check if speed >= 5 mph with accuracy validation and confirmation
+        if (!isTripActive) {
+          // Validate accuracy - only trust speed if GPS accuracy is good
+          const accuracyMeters = location.coords.accuracy || 999;
+          const isAccuracyGood = accuracyMeters <= MAX_ACCURACY_METERS;
+
+          if (shouldLog) {
+            console.log(
+              '[HeadlessTask] Auto-start check - Speed:',
+              speedMph.toFixed(2),
+              'mph, Accuracy:',
+              accuracyMeters.toFixed(1),
+              'm',
+              isAccuracyGood ? '(Good)' : '(Poor - ignoring)',
+            );
+          }
+
+          // Only process if accuracy is good
+          if (isAccuracyGood && speedMph >= AUTO_START_SPEED_MPH) {
+            // Add current reading to recent readings (keep only last 10 seconds)
+            const currentTime = Date.now();
+            recentSpeedReadings = recentSpeedReadings.filter(
+              reading => currentTime - reading.timestamp < 10000, // Keep last 10 seconds
+            );
+
+            recentSpeedReadings.push({
+              speedMph,
+              timestamp: currentTime,
+            });
+
+            if (shouldLog) {
+              console.log(
+                '[HeadlessTask] Speed >= 5 mph detected. Confirmations:',
+                recentSpeedReadings.length,
+                '/',
+                AUTO_START_CONFIRMATION_COUNT,
+              );
+            }
+
+            // Check if we have enough confirmations
+            if (recentSpeedReadings.length >= AUTO_START_CONFIRMATION_COUNT) {
+              console.log(
+                '[HeadlessTask] ✅ Auto-start confirmed! Starting trip after',
+                AUTO_START_CONFIRMATION_COUNT,
+                'readings >= 5 mph',
+              );
+
+              const tripStartTime = Date.now();
+              const newTripState = {
+                isTripActive: true,
+                tripStartTime: tripStartTime,
+                trackingMode: 'auto',
+                isAutoTripStarted: true,
+                isTestMode: false, // Auto-started trips are not test mode
+                tripStartLocation: {
+                  latitude: location.coords.latitude,
+                  longitude: location.coords.longitude,
+                },
+                tripRouteCoordinates: [
+                  {
+                    latitude: location.coords.latitude,
+                    longitude: location.coords.longitude,
+                  },
+                ],
+              };
+
+              try {
+                await AsyncStorage.setItem(
+                  ACTIVE_TRIP_KEY,
+                  JSON.stringify(newTripState),
+                );
+                console.log(
+                  '[HeadlessTask] Trip started and saved to AsyncStorage',
+                );
+              } catch (storageError) {
+                console.error(
+                  '[HeadlessTask] Error saving trip start to AsyncStorage:',
+                  storageError,
+                );
+                // Don't throw - just log the error
+              }
+              // Clear confirmations after starting
+              recentSpeedReadings = [];
+            }
+          } else if (!isAccuracyGood || speedMph < AUTO_START_SPEED_MPH) {
+            // Speed dropped below threshold or accuracy is poor - clear confirmations
+            recentSpeedReadings = [];
+          }
+        } else if (isTripActive && tripState) {
+          const lastCoord =
+            tripState.tripRouteCoordinates?.length > 0
+              ? tripState.tripRouteCoordinates[
+                  tripState.tripRouteCoordinates.length - 1
+                ]
+              : null;
+
+          const shouldAddCoord =
+            !lastCoord ||
+            now - lastCoordinateUpdateTime >= COORDINATE_UPDATE_THROTTLE_MS || // Add every 10 seconds
+            calculateDistance(
+              lastCoord.latitude,
+              lastCoord.longitude,
+              location.coords.latitude,
+              location.coords.longitude,
+            ) > 10; // Or if moved more than 10 meters
+
+          // Track updated coordinates for auto-stop check
+          let currentCoordinates = tripState.tripRouteCoordinates || [];
+
+          if (shouldAddCoord) {
+            const updatedCoordinates = [
+              ...(tripState.tripRouteCoordinates || []),
+              {
+                latitude: location.coords.latitude,
+                longitude: location.coords.longitude,
+              },
+            ];
+
+            // Update trip state with new coordinates (limit to last 1000 to avoid storage issues)
+            const limitedCoordinates = updatedCoordinates.slice(-1000);
+            currentCoordinates = limitedCoordinates; // Use updated coordinates for auto-stop check
+            const updatedTripState = {
+              ...tripState,
+              tripRouteCoordinates: limitedCoordinates,
+            };
+
+            try {
+              await AsyncStorage.setItem(
+                ACTIVE_TRIP_KEY,
+                JSON.stringify(updatedTripState),
+              );
+              lastCoordinateUpdateTime = now;
+            } catch (storageError) {
+              console.error(
+                '[HeadlessTask] Error saving coordinates to AsyncStorage:',
+                storageError,
+              );
+              // Don't throw - continue processing
+            }
+
+            // Coordinate added (logged only if needed for debugging)
+          } else {
+            currentCoordinates = tripState.tripRouteCoordinates || [];
+          }
+
+          // Check auto-stop every time we have enough coordinates
+          // Re-read trip state to get latest coordinates (important in kill mode, especially Android)
+          let latestCoordinatesForCheck = currentCoordinates;
+          try {
+            const latestTripStateData = await AsyncStorage.getItem(
+              ACTIVE_TRIP_KEY,
+            );
+            if (latestTripStateData) {
+              const latestTripState = JSON.parse(latestTripStateData);
+              latestCoordinatesForCheck =
+                latestTripState.tripRouteCoordinates || currentCoordinates;
+            }
+          } catch (error) {
+            // Use current coordinates if read fails
+            console.error(
+              '[HeadlessTask] Error reading latest coordinates:',
+              error,
+            );
+          }
+
+          // CRITICAL: Always check auto-stop if we have enough coordinates, even if we didn't add a new coordinate
+          // This is especially important on Android where location updates might be less frequent
+          if (latestCoordinatesForCheck.length >= MIN_COORDINATES_FOR_STOP) {
+            const coordinates = latestCoordinatesForCheck;
+
+            const speedIsZero = speedMph < STATIONARY_SPEED_MPH || rawSpeed < 0;
+            const activityIsStill = location.activity?.type === 'still';
+
+            const coordinatesStationary = areCoordinatesStationary(
+              coordinates,
+              MIN_COORDINATES_FOR_STOP,
+              STATIONARY_RADIUS_METERS,
+            );
+
+            // All conditions met: stop the trip
+            // UNIFIED LOGIC: Made more lenient for both platforms
+            // Vehicle is stationary if:
+            // 1. Speed is zero (primary indicator)
+            // 2. OR speed is invalid (negative) and coordinates are stationary
+            // 3. OR speed is zero and activity is still (fallback)
+            // Both platforms: If speed is 0 and coordinates are stationary, we're stationary
+            // This is more reliable than relying on isMoving/activity which may not be reported correctly
+            const isStationary =
+              (speedIsZero && coordinatesStationary) || // Primary: speed 0 + coords stationary
+              (rawSpeed < 0 && coordinatesStationary) || // Fallback: invalid speed + coords stationary
+              (speedIsZero && activityIsStill) || // Fallback: speed 0 + activity still
+              (speedIsZero && !isMoving && coordinatesStationary); // Fallback: speed 0 + not moving + coords stationary
+
+            // Check if test mode is enabled (read from trip state)
+            const isTestMode = tripState?.isTestMode || false;
+
+            // Log for debugging (more frequent when we have enough coordinates)
+            const shouldLogCheck = now - lastLogTime > 2000; // Log every 2 seconds when checking auto-stop
+            if (shouldLogCheck) {
+              console.log(
+                `[HeadlessTask] [${platform.toUpperCase()}] Auto-stop check - Coords:`,
+                coordinates.length,
+                'Speed:',
+                speedMph.toFixed(2),
+                'mph, Moving:',
+                isMoving,
+                'Raw Speed:',
+                rawSpeed,
+                'Activity:',
+                location.activity?.type || 'unknown',
+                'Stationary:',
+                isStationary,
+                'Coords Stationary:',
+                coordinatesStationary,
+                'Test Mode:',
+                isTestMode,
+                'Should Stop:',
+                isTestMode
+                  ? coordinatesStationary
+                  : isStationary && coordinatesStationary,
+              );
+              lastLogTime = now;
+            }
+
+            // In test mode: only require coordinates to be stationary (ignore speed)
+            // In normal mode: require both vehicle AND coordinates to be stationary
+            const shouldStop = isTestMode
+              ? coordinatesStationary
+              : isStationary && coordinatesStationary;
+
+            if (shouldStop) {
+              console.log(
+                isTestMode
+                  ? '[HeadlessTask] ✅ Test trip stopped: 20 coordinates within 50m radius'
+                  : '[HeadlessTask] Trip stopped: 20 coordinates within 50m, speed=0, stationary',
+              );
+
+              const stopTime = Date.now();
+
+              // Get latest trip state (re-read to ensure we have the most recent data)
+              // This is critical in kill mode to avoid race conditions
+              let latestTripState = tripState; // Default to current tripState
+              try {
+                const latestTripStateData = await AsyncStorage.getItem(
+                  ACTIVE_TRIP_KEY,
+                );
+                if (latestTripStateData) {
+                  latestTripState = JSON.parse(latestTripStateData);
+                }
+              } catch (error) {
+                // Use current tripState as fallback - CRITICAL for auto-stop to work
+                console.error(
+                  '[HeadlessTask] Error reading latest trip state:',
+                  error,
+                );
+                latestTripState = tripState;
+              }
+
+              // Double-check trip is still active (might have been stopped by another process)
+              if (latestTripState?.isTripActive) {
+                // Mark trip as stopped (will be saved to history when app is restored)
+                // Include all coordinates in the stopped state for proper history saving
+                const stoppedTripState = {
+                  ...latestTripState,
+                  isTripActive: false,
+                  tripEndTime: stopTime,
+                  // Ensure coordinates are included (use latest from AsyncStorage)
+                  tripRouteCoordinates:
+                    latestTripState.tripRouteCoordinates || currentCoordinates,
+                };
+
+                try {
+                  await AsyncStorage.setItem(
+                    ACTIVE_TRIP_KEY,
+                    JSON.stringify(stoppedTripState),
+                  );
+                } catch (storageError) {
+                  console.error(
+                    '[HeadlessTask] Error saving stopped trip state:',
+                    storageError,
+                  );
+                  // Don't throw - error is logged
+                }
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.error('[HeadlessTask] Error:', error);
+      }
+    }
+
+    if (name === 'heartbeat') {
+      const heartbeatTime = Date.now();
+      const heartbeatEvent = params; // Heartbeat event contains location data
+      const platform = Platform?.OS || 'UNKNOWN'; // Declare once for this handler
+
+      try {
+        // Get current tracking mode
+        let trackingMode;
+        try {
+          trackingMode = await AsyncStorage.getItem(TRACKING_MODE_KEY);
+        } catch (error) {
+          console.error(
+            '[HeadlessTask] Heartbeat - Error reading tracking mode:',
+            error,
+          );
+          trackingMode = 'auto'; // Default to auto on error
+        }
+        if (trackingMode !== 'auto') {
+          return; // Not in auto mode, skip
+        }
+
+        // Get current trip state
+        let tripState = null;
+        try {
+          const tripStateData = await AsyncStorage.getItem(ACTIVE_TRIP_KEY);
+          if (tripStateData) {
+            tripState = JSON.parse(tripStateData);
+          }
+        } catch (error) {
+          console.error(
+            '[HeadlessTask] Heartbeat - Error reading/parsing trip state:',
+            error,
+          );
+          // On error, continue - tripState will be null, which is fine
+          tripState = null;
+        }
+        const isTripActive = tripState?.isTripActive || false;
+
+        // Skip if trip already stopped
+        if (!isTripActive || !tripState) {
+          return;
+        }
+
+        if (heartbeatEvent?.location && heartbeatEvent.location.coords) {
+          const location = heartbeatEvent.location;
+          const currentCoords = tripState.tripRouteCoordinates || [];
+
+          // Add coordinate from heartbeat (same as App.tsx)
+          const updatedCoords = [
+            ...currentCoords,
+            {
+              latitude: location.coords.latitude,
+              longitude: location.coords.longitude,
+            },
+          ];
+
+          // Check auto-stop with heartbeat location data (same logic as App.tsx)
+          const rawSpeed = location.coords.speed;
+          const speedMps = rawSpeed && rawSpeed >= 0 ? rawSpeed : 0;
+          const speedMph = speedMps * 2.23694;
+          // More lenient isMoving check - only true if explicitly moving
+          // Note: heartbeat events may use is_moving (snake_case) or isMoving (camelCase)
+          const isMoving =
+            (location.is_moving === true || location.isMoving === true) &&
+            location.activity?.type !== 'still';
+
+          const speedIsZero =
+            speedMph < STATIONARY_SPEED_MPH ||
+            (rawSpeed !== undefined && rawSpeed < 0);
+          const activityIsStill = location.activity?.type === 'still';
+
+          const hasEnoughCoordinates =
+            updatedCoords.length >= MIN_COORDINATES_FOR_STOP;
+
+          // Calculate coordinates stationary early (needed for vehicleIsStationary calculation)
+          const coordinatesStationary = hasEnoughCoordinates
+            ? areCoordinatesStationary(
+                updatedCoords,
+                MIN_COORDINATES_FOR_STOP,
+                STATIONARY_RADIUS_METERS,
+              )
+            : false;
+
+          // Vehicle is stationary if:
+          // UNIFIED LOGIC: Made more lenient for both platforms (same as location handler)
+          // 1. Speed is zero and coordinates are stationary (primary indicator)
+          // 2. OR speed is invalid (negative) and coordinates are stationary
+          // 3. OR speed is zero and activity is still (fallback)
+          // Both platforms use same logic for consistency
+          const vehicleIsStationary =
+            (speedIsZero && !isMoving) || // Basic check
+            (rawSpeed < 0 && coordinatesStationary) || // Invalid speed + coords stationary
+            (speedIsZero && activityIsStill) || // Speed 0 + activity still
+            (speedIsZero && coordinatesStationary); // Primary: speed 0 + coords stationary
+
+          // Save updated coordinates first (with error handling)
+          const updatedTripState = {
+            ...tripState,
+            tripRouteCoordinates: updatedCoords,
+          };
+          try {
+            await AsyncStorage.setItem(
+              ACTIVE_TRIP_KEY,
+              JSON.stringify(updatedTripState),
+            );
+          } catch (storageError) {
+            console.error(
+              '[HeadlessTask] Heartbeat - Error saving coordinates:',
+              storageError,
+            );
+            // Don't throw - continue processing
+          }
+
+          // Check auto-stop if we have enough coordinates
+          if (hasEnoughCoordinates) {
+            // Check if test mode is enabled (read from trip state)
+            const isTestMode = tripState?.isTestMode || false;
+
+            // Log for debugging (more frequent when checking auto-stop)
+            const shouldLogCheck = heartbeatTime - lastLogTime > 2000; // Log every 2 seconds
+            if (shouldLogCheck) {
+              console.log(
+                `[HeadlessTask] [${platform.toUpperCase()}] Heartbeat auto-stop check - Coords:`,
+                updatedCoords.length,
+                'Speed:',
+                speedMph.toFixed(2),
+                'mph, Moving:',
+                isMoving,
+                'Raw Speed:',
+                rawSpeed,
+                'Activity:',
+                location.activity?.type || 'unknown',
+                'Vehicle Stationary:',
+                vehicleIsStationary,
+                'Coords Stationary:',
+                coordinatesStationary,
+                'Test Mode:',
+                isTestMode,
+                'Should Stop:',
+                isTestMode
+                  ? coordinatesStationary
+                  : vehicleIsStationary && coordinatesStationary,
+              );
+              lastLogTime = heartbeatTime;
+            }
+
+            // In test mode: only require coordinates to be stationary (ignore speed)
+            // In normal mode: require both vehicle AND coordinates to be stationary
+            const shouldStop = isTestMode
+              ? coordinatesStationary
+              : vehicleIsStationary && coordinatesStationary;
+
+            if (shouldStop) {
+              console.log(
+                isTestMode
+                  ? '[HeadlessTask] ✅ Test trip stopped: 20 coordinates within 50m radius'
+                  : '[HeadlessTask] Trip stopped: 20 coordinates within 50m, speed=0, stationary',
+              );
+
+              const stopTime = heartbeatTime;
+
+              // Get latest trip state (re-read to ensure we have the most recent data)
+              let latestTripState = tripState; // Default to current tripState
+              try {
+                const latestTripStateData = await AsyncStorage.getItem(
+                  ACTIVE_TRIP_KEY,
+                );
+                if (latestTripStateData) {
+                  latestTripState = JSON.parse(latestTripStateData);
+                }
+              } catch (error) {
+                // Use current tripState as fallback - CRITICAL for auto-stop to work
+                console.error(
+                  '[HeadlessTask] Heartbeat - Error reading latest trip state:',
+                  error,
+                );
+                latestTripState = tripState;
+              }
+
+              if (latestTripState?.isTripActive) {
+                // Mark trip as stopped (will be saved to history when app is restored)
+                const stoppedTripState = {
+                  ...latestTripState,
+                  isTripActive: false,
+                  tripEndTime: stopTime,
+                  // Ensure coordinates are included
+                  tripRouteCoordinates:
+                    latestTripState.tripRouteCoordinates || updatedCoords,
+                };
+
+                try {
+                  await AsyncStorage.setItem(
+                    ACTIVE_TRIP_KEY,
+                    JSON.stringify(stoppedTripState),
+                  );
+                  console.log(
+                    '[HeadlessTask] Heartbeat - Trip stopped and saved. Coordinates:',
+                    stoppedTripState.tripRouteCoordinates.length,
+                  );
+                } catch (storageError) {
+                  console.error(
+                    '[HeadlessTask] Heartbeat - Error saving stopped trip state:',
+                    storageError,
+                  );
+                  // Continue - error logged but don't crash
+                }
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.error('[HeadlessTask] Heartbeat error:', error);
+      }
+    }
+  } catch (error) {
+    // Catch any unhandled errors in the headless task to prevent crashes
+    console.error('[HeadlessTask] Unhandled error in headless task:', error);
+    // Don't rethrow - prevent crash dialogs
+  }
+};
+
+// Register the headless task
+BackgroundGeolocation.registerHeadlessTask(headlessTask);
